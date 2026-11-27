@@ -1568,6 +1568,81 @@ fn test_json_trace_depth_removes_nested_nodes(prj: _, cmd: _) {
     }
 }
 
+// `-s` drops passing tests' traces from `--json` and `--json-file`, including deployment
+// bytecode, while failing tests keep theirs.
+// <https://github.com/foundry-rs/foundry/issues/18769>
+#[forgetest]
+fn json_suppress_successful_traces(prj: _, cmd: _) {
+    prj.add_test(
+        "SuppressJson.t.sol",
+        r#"
+contract Child {
+    uint256 public value;
+
+    function set(uint256 v) public {
+        value = v;
+    }
+}
+
+contract SuppressJsonTest {
+    function testPass() public {
+        Child child = new Child();
+        child.set(1);
+    }
+
+    function testRevert() public {
+        Child child = new Child();
+        child.set(1);
+        require(false, "boom");
+    }
+}
+"#,
+    );
+
+    let suite = "test/SuppressJson.t.sol:SuppressJsonTest";
+    fn traces_of<'a>(
+        results: &'a serde_json::Value,
+        suite: &str,
+        test: &str,
+    ) -> &'a Vec<serde_json::Value> {
+        results[suite]["test_results"][test]["traces"].as_array().unwrap()
+    }
+
+    let unsuppressed: serde_json::Value = serde_json::from_slice(
+        &cmd.args(["test", "-vvv", "--json"]).assert_failure().get_output().stdout,
+    )
+    .unwrap();
+    let pass_traces = traces_of(&unsuppressed, suite, "testPass()");
+    assert!(
+        pass_traces.iter().any(|trace| trace[0] == "Deployment"),
+        "passing tests keep deployment traces in JSON unless -s is set"
+    );
+
+    let suppressed: serde_json::Value = serde_json::from_slice(
+        &cmd.forge_fuse()
+            .args(["test", "-vvv", "--json", "-s"])
+            .assert_failure()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert!(traces_of(&suppressed, suite, "testPass()").is_empty());
+    let failed = traces_of(&suppressed, suite, "testRevert()");
+    assert!(failed.iter().any(|trace| trace[0] == "Deployment"));
+    assert!(failed.iter().any(|trace| trace[0] == "Execution"));
+
+    let json_path = prj.root().join("results.json");
+    cmd.forge_fuse().args(["test", "-vvv", "-s", "--json-file"]).arg(&json_path).assert_failure();
+    let file_results: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&json_path).unwrap()).unwrap();
+    assert!(traces_of(&file_results, suite, "testPass()").is_empty());
+    assert!(
+        traces_of(&file_results, suite, "testRevert()")
+            .iter()
+            .any(|trace| trace[0] == "Deployment")
+    );
+}
+
 #[forgetest]
 fn can_run_test_with_json_output_non_verbose(prj: _, cmd: _) {
     prj.insert_ds_test();
